@@ -1,9 +1,10 @@
 import json
 import logging
-from http.server import HTTPServer, BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 from backend.app.schemas.api import ContextPushRequest, TickRequest, ReplyRequest
+from backend.app.docs import root_response, openapi_schema, swagger_ui_html
 from backend.app.services.context_service import context_service
 from backend.app.services.tick_service import tick_service
 from backend.app.services.reply_service import reply_service
@@ -17,6 +18,19 @@ from backend.app.llm.supabase_client import supabase
 
 logger = logging.getLogger(__name__)
 
+_bootstrapped = False
+
+
+def _ensure_bootstrapped() -> None:
+    global _bootstrapped
+
+    if not _bootstrapped:
+        supabase.initialize_schema()
+        if not supabase.ping():
+            raise RuntimeError('Supabase database health check failed')
+        _bootstrapped = True
+
+
 class VeraRequestHandler(BaseHTTPRequestHandler):
     def _send_json(self, data: dict, status_code: int = 200):
         body = json.dumps(data).encode('utf-8')
@@ -29,6 +43,20 @@ class VeraRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_html(self, html: str, status_code: int = 200):
+        body = html.encode('utf-8')
+        self.send_response(status_code)
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Access-Control-Allow-Origin', '*')
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_no_content(self):
+        self.send_response(204)
+        self.send_header('Access-Control-Allow-Origin', '*')
+        self.end_headers()
+
     def do_OPTIONS(self):
         self.send_response(204)
         self.send_header('Access-Control-Allow-Origin', '*')
@@ -40,14 +68,25 @@ class VeraRequestHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path.rstrip('/')
 
-        if path == '/v1/healthz' or path == '/healthz':
+        if path == '':
+            self._send_json(root_response())
+        elif path == '/docs':
+            self._send_html(swagger_ui_html())
+        elif path == '/openapi.json':
+            self._send_json(openapi_schema())
+        elif path in ('/favicon.ico', '/favicon.png'):
+            self._send_no_content()
+        elif path == '/v1/healthz' or path == '/healthz':
+            _ensure_bootstrapped()
             resp = health_service.get_healthz()
             self._send_json(resp.model_dump())
         elif path == '/v1/metadata' or path == '/metadata':
+            _ensure_bootstrapped()
             resp = health_service.get_metadata()
             self._send_json(resp.model_dump())
         # DEV API ENDPOINTS
         elif path == '/dev/contexts':
+            _ensure_bootstrapped()
             scope = parse_qs(parsed.query).get('scope', [None])[0]
             if scope:
                 data = context_store.list_contexts(scope)
@@ -55,12 +94,15 @@ class VeraRequestHandler(BaseHTTPRequestHandler):
                 data = {s: context_store.list_contexts(s) for s in ['category', 'merchant', 'customer', 'trigger']}
             self._send_json({'status': 'ok', 'data': data})
         elif path == '/dev/brains':
+            _ensure_bootstrapped()
             brains = {mid: brain.model_dump() for mid, brain in merchant_brain_store.list_brains().items()}
             self._send_json({'status': 'ok', 'data': brains})
         elif path == '/dev/conversations':
+            _ensure_bootstrapped()
             convos = conversation_store.list_conversations()
             self._send_json({'status': 'ok', 'data': convos})
         elif path == '/dev/suppression':
+            _ensure_bootstrapped()
             self._send_json({'status': 'ok', 'data': list(suppression_store.list_suppressions().keys())})
         else:
             self._send_json({'error': 'Not Found', 'path': path}, status_code=404)
@@ -78,6 +120,7 @@ class VeraRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == '/v1/context':
+            _ensure_bootstrapped()
             try:
                 req = ContextPushRequest(**body_json)
                 res = context_service.process_context_push(req)
@@ -87,6 +130,7 @@ class VeraRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({'accepted': False, 'reason': 'invalid_request', 'details': str(e)}, status_code=400)
 
         elif path == '/v1/tick':
+            _ensure_bootstrapped()
             try:
                 req = TickRequest(**body_json)
                 res = tick_service.process_tick(req)
@@ -96,6 +140,7 @@ class VeraRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({'actions': [], 'error': str(e)}, status_code=200)
 
         elif path == '/v1/reply':
+            _ensure_bootstrapped()
             try:
                 req = ReplyRequest(**body_json)
                 res = reply_service.process_reply(req)
@@ -105,6 +150,7 @@ class VeraRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({'action': 'end', 'rationale': f'Error processing reply: {str(e)}'}, status_code=200)
 
         elif path == '/v1/teardown' or path == '/dev/teardown':
+            _ensure_bootstrapped()
             context_store.clear()
             merchant_brain_store.clear()
             conversation_store.clear()
@@ -119,9 +165,6 @@ class VeraRequestHandler(BaseHTTPRequestHandler):
         pass
 
 def run_server(host: str = settings.HOST, port: int = settings.PORT):
-    supabase.initialize_schema()
-    if not supabase.ping():
-        raise RuntimeError('Supabase database health check failed')
     server_address = (host, port)
     httpd = ThreadingHTTPServer(server_address, VeraRequestHandler)
     print(f"Vera AI Server listening on {host}:{port}...")

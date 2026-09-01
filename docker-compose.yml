@@ -1,0 +1,18 @@
+version: '3.8'
+
+services:
+  vera:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      PORT: 8080
+      LLM_MODEL: ${LLM_MODEL}
+      LLM_PROVIDER: ${LLM_PROVIDER}
+      LLM_API_KEY: ${LLM_API_KEY}
+      LLM_BASE_URL: ${LLM_BASE_URL}
+      LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0.2}
+      LLM_TIMEOUT: ${LLM_TIMEOUT:-12}
+    volumes:
+      - ./backend:/app/backend
+    command: python -m backend.app.main 8080

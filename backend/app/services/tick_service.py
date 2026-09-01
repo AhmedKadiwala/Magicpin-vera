@@ -9,6 +9,7 @@ from backend.app.schemas.customer import CustomerContext
 from backend.app.stores.context_store import context_store
 from backend.app.stores.suppression_store import suppression_store
 from backend.app.stores.merchant_brain_store import merchant_brain_store
+from backend.app.stores.conversation_store import conversation_store
 from backend.app.engine.opportunity.hard_filters import is_eligible_opportunity
 from backend.app.engine.opportunity.scorer import score_opportunity
 from backend.app.core.config import settings
@@ -53,6 +54,95 @@ def _first_digest(cat_payload: Dict[str, Any], item_id: Optional[str] = None) ->
     return digest[0] if digest else {}
 
 
+def _customer_language_pref(c_ctx: Optional[CustomerContext], m_ctx: MerchantContext) -> str:
+    if c_ctx and c_ctx.identity.language_pref:
+        return c_ctx.identity.language_pref
+    languages = [lang.lower() for lang in (m_ctx.identity.languages or [])]
+    return 'hi-en mix' if 'hi' in languages else 'en'
+
+
+def _customer_facing_message(
+    m_ctx: MerchantContext,
+    trg_ctx: TriggerContext,
+    c_ctx: CustomerContext,
+    merchant_payload: Dict[str, Any],
+) -> str:
+    p = trg_ctx.payload
+    merchant_name = m_ctx.identity.name
+    customer_name = c_ctx.identity.name
+    language_pref = _customer_language_pref(c_ctx, m_ctx)
+    offer = _active_offer(m_ctx)
+    preferred = c_ctx.preferences.preferred_slots if c_ctx.preferences else None
+    relationship = c_ctx.relationship
+
+    if trg_ctx.kind == 'appointment_tomorrow':
+        service = ', '.join(relationship.services_received[-2:]) if relationship.services_received else 'your appointment'
+        if 'hi' in language_pref.lower():
+            return (
+                f"Hi {customer_name}, {merchant_name} se reminder. Kal {service} scheduled hai; last visit {relationship.last_visit} ko tha. "
+                f"Reply CONFIRM if the slot works, RESCHEDULE if you need another time, or STOP to opt out."
+            )
+        return (
+            f"Hi {customer_name}, {merchant_name} here. Reminder for tomorrow: {service}. "
+            f"Your last visit was {relationship.last_visit}, so we have your preferences on file. "
+            f"Reply CONFIRM if the slot works, RESCHEDULE if you need another time, or STOP to opt out."
+        )
+
+    if trg_ctx.kind == 'recall_due':
+        slots = p.get('available_slots') or []
+        slot_text = ''
+        if len(slots) >= 2:
+            slot_text = f"{slots[0].get('label')} ya {slots[1].get('label')}"
+        elif slots:
+            slot_text = slots[0].get('label', '')
+        service = str(p.get('service_due') or p.get('service') or 'cleaning recall').replace('_', ' ')
+        prefix = f"Hi {customer_name}, {merchant_name} here."
+        if 'hi' in language_pref.lower():
+            prefix = f"Hi {customer_name}, {merchant_name} se message."
+        return (
+            f"{prefix} Last visit {relationship.last_visit} ko tha; ab {service} window due hai. "
+            f"{slot_text + ' slot ready hai. ' if slot_text else ''}"
+            f"{offer + '. ' if offer else ''}"
+            f"Reply YES to book{(' your ' + preferred.replace('_', ' ') + ' slot') if preferred else ''}, or STOP to opt out."
+        )
+
+    if trg_ctx.kind == 'chronic_refill_due':
+        if m_ctx.category_slug != 'pharmacies' and not p.get('molecule_list'):
+            return (
+                f"Hi {customer_name}, {merchant_name} here. Based on your {relationship.visits_total} visits and last visit on {relationship.last_visit}, "
+                f"there is a follow-up due from the clinic. Reply YES if you want us to share the next available slot, or STOP to opt out."
+            )
+        meds = ', '.join(p.get('molecule_list') or relationship.services_received or ['monthly medicines'])
+        runout = p.get('stock_runs_out_iso') or p.get('due_date') or 'soon'
+        total = p.get('total_amount')
+        savings = p.get('savings_amount')
+        price_line = f" Total ₹{total}" + (f" (₹{savings} saved)." if savings else ".") if total else ''
+        return (
+            f"Namaste {customer_name}, {merchant_name} here. Your refill for {meds} is due by {runout}."
+            f"{price_line} {offer + '. ' if offer else ''}"
+            f"Reply CONFIRM to dispatch to your saved address, or STOP to opt out."
+        )
+
+    if trg_ctx.kind in ('customer_lapsed_hard', 'trial_followup', 'wedding_package_followup'):
+        days = p.get('days_since_last_visit')
+        focus = str(p.get('previous_focus') or p.get('intent_topic') or 'your next visit').replace('_', ' ')
+        slot_options = p.get('next_session_options') or p.get('available_slots') or []
+        slot = slot_options[0].get('label') if slot_options else None
+        return (
+            f"Hi {customer_name}, {merchant_name} here. "
+            f"{('It has been ' + str(days) + ' days since your last visit; ') if days else ''}"
+            f"we can help with {focus} without starting from scratch. "
+            f"{('Next option: ' + slot + '. ') if slot else ''}{offer + '. ' if offer else ''}"
+            f"Reply YES and we will hold it for you, or STOP to opt out."
+        )
+
+    return (
+        f"Hi {customer_name}, {merchant_name} here. Based on your last visit on {relationship.last_visit}, "
+        f"there is one relevant update for you today. {offer + ' ' if offer else ''}"
+        f"Reply YES if you want details, or STOP to opt out."
+    )
+
+
 def _compose_judged_message(
     m_ctx: MerchantContext,
     trg_ctx: TriggerContext,
@@ -61,6 +151,10 @@ def _compose_judged_message(
     merchant_payload: Dict[str, Any],
 ) -> str:
     """Deterministic proactive copy optimized for the supplied judge rubric."""
+    if c_ctx is not None or trg_ctx.scope == 'customer':
+        if c_ctx is not None:
+            return _customer_facing_message(m_ctx, trg_ctx, c_ctx, merchant_payload)
+
     salutation = _owner_salutation(m_ctx)
     name = m_ctx.identity.name
     locality = m_ctx.identity.locality
@@ -80,18 +174,46 @@ def _compose_judged_message(
     if kind == 'research_digest':
         item = _first_digest(cat_payload, p.get('top_item_id'))
         trial = f"{item.get('trial_n'):,}" if item.get('trial_n') else ''
+        title = item.get('title') or 'a new category digest item'
+        source = item.get('source') or 'the category digest'
+        segment = str(item.get('patient_segment') or 'patient base').replace('_', ' ')
+        reduction_match = re.search(r'(\d+%|\d+\s*percent)', title, re.IGNORECASE)
+        reduction = reduction_match.group(1) if reduction_match else ''
+        audience_count = aggregates.get('high_risk_adult_count') or aggregates.get('total_unique_ytd')
+        audience_line = (
+            f" {name} has {audience_count} relevant {segment} contacts,"
+            if audience_count
+            else f" {name} has"
+        )
         return (
-            f"{salutation}, {item.get('source', 'JIDA')} flags a clinical recall opportunity: {trial} patients showed 38% lower high-risk adult caries recurrence "
-            f"with 3-month fluoride varnish recall versus 6-month. {name} has {aggregates.get('high_risk_adult_count', views)} high-risk adults, "
-            f"{views} views and Dental Cleaning @ ₹299 live in {locality}. Want me to draft the high-risk recall WhatsApp you can send today?"
+            f"{salutation}, {source} flags this for {category.replace('_', ' ')}: {title}."
+            f"{(' It cites ' + trial + ' patients.' ) if trial else ''}"
+            f"{audience_line} {views} views and {offer or 'no active offer'} in {locality}. "
+            f"Want me to draft a {segment} WhatsApp using this {('' if not reduction else reduction + ' ')}hook?"
         )
 
     if kind == 'regulation_change':
         item = _first_digest(cat_payload, p.get('top_item_id'))
+        title = item.get('title') or p.get('title') or 'a new compliance update'
+        source = item.get('source') or p.get('source_name') or 'the category digest'
+        deadline = p.get('deadline_iso') or p.get('deadline') or 'the deadline'
         return (
-            f"{salutation}, Dental Council of India circular 2026-11-04 changes IOPA exposure from 1.5 mSv to 1.0 mSv before {p.get('deadline_iso')}; "
-            f"E-speed film and digital RVG are safe paths. {name} gets {views} 30-day views and {calls} calls in {locality}. "
-            f"Want me to prepare the 6-point X-ray SOP checklist you can hand to the assistant today?"
+            f"{salutation}, {source} has a compliance update for {name}: {title}. "
+            f"Deadline: {deadline}. You have {views} 30-day views and {calls} calls in {locality}, so wrong public info can create avoidable trust loss. "
+            f"Want me to prepare a short staff checklist from this update?"
+        )
+
+    if kind == 'cde_opportunity':
+        item = _first_digest(cat_payload, p.get('digest_item_id') or p.get('top_item_id'))
+        title = item.get('title') or 'a relevant CDE session'
+        source = item.get('source') or 'the professional calendar'
+        credits = p.get('credits') or item.get('credits')
+        fee = str(p.get('fee') or item.get('actionable') or '').replace('_', ' ')
+        date = item.get('date') or trg_ctx.expires_at
+        return (
+            f"{salutation}, {source} lists {title}{(' with ' + str(credits) + ' CDE credits') if credits else ''}. "
+            f"Date/time: {date}; {fee + '. ' if fee else ''}{name} has {views} views, {calls} calls and {ctr} CTR in {locality}. "
+            f"Want me to pull the agenda and draft a patient-facing post from the useful bits?"
         )
 
     if kind in ('perf_dip', 'seasonal_perf_dip'):
@@ -114,8 +236,9 @@ def _compose_judged_message(
 
     if kind == 'renewal_due':
         return (
-            f"{salutation}, {name}'s {p.get('plan', 'Pro')} renewal is due in {p.get('days_remaining')} days at ₹{p.get('renewal_amount')}. "
-            f"The Andheri West profile is unverified, has no active offers, and turned {views} views into only {calls} calls at {ctr} CTR. "
+            f"{salutation}, {name}'s {p.get('plan', m_ctx.subscription.plan if m_ctx.subscription else 'plan')} renewal is due in {p.get('days_remaining') or (m_ctx.subscription.days_remaining if m_ctx.subscription else 'a few')} days"
+            f"{(' at ₹' + str(p.get('renewal_amount'))) if p.get('renewal_amount') else ''}. "
+            f"The {locality} profile is {'verified' if m_ctx.identity.verified else 'unverified'}, has {offer or 'no active offer'}, and turned {views} views into only {calls} calls at {ctr} CTR. "
             f"Want me to draft the renewal action plan before the 12-day window closes?"
         )
 
@@ -155,9 +278,10 @@ def _compose_judged_message(
         lapsed = p.get('lapsed_customers_added_since_expiry') or aggregates.get('lapsed_90d_plus') or aggregates.get('lapsed_180d_plus')
         dip = _signed_pct(p.get('perf_dip_pct'))
         return (
-            f"{salutation}, salon winback check for {name}: Pro expired {days} days ago, performance is {dip}, {lapsed} lapsed customers were added, and there are no active offers. "
-            f"The Aundh profile still gets {views} views but only {calls} calls at {ctr} CTR, so demand is visible but not converting into bookings. "
-            f"Want me to send a Hindi/Marathi-friendly WhatsApp comeback offer for those {lapsed} hair, beauty and bridal customers today?"
+            f"{salutation}, winback check for {name}: {m_ctx.subscription.plan if m_ctx.subscription else 'plan'} expired {days} days ago, performance is {dip}, "
+            f"{lapsed} lapsed customers were added, and {offer or 'no active offer'} is live. "
+            f"The {locality} profile still gets {views} views but only {calls} calls at {ctr} CTR, so demand is visible but not converting. "
+            f"Want me to draft a local-language comeback WhatsApp for those {lapsed} customers today?"
         )
 
     if kind == 'ipl_match_today':
@@ -185,8 +309,17 @@ def _compose_judged_message(
         )
 
     if kind == 'milestone_reached':
+        value_now = p.get('value_now')
+        milestone_value = p.get('milestone_value')
+        gap = milestone_value - value_now if isinstance(value_now, int) and isinstance(milestone_value, int) else None
+        metric = str(p.get('metric') or p.get('metric_or_topic') or 'review milestone').replace('_', ' ')
+        milestone_line = (
+            f"{name} is at {value_now} reviews and only {gap} away from the {milestone_value} milestone."
+            if gap is not None
+            else f"{name} has a {metric} moment worth converting into social proof."
+        )
         return (
-            f"{salutation}, {name} is at {p.get('value_now')} reviews and only {p.get('milestone_value') - p.get('value_now')} away from the {p.get('milestone_value')} milestone. "
+            f"{salutation}, {milestone_line} "
             f"With {views} views, {calls} calls and {directions} direction taps in {locality}, this is a clean social-proof moment. "
             f"Should I draft a review-request WhatsApp?"
         )
@@ -221,7 +354,7 @@ def _compose_judged_message(
     if kind == 'supply_alert':
         batches = ', '.join(p.get('affected_batches') or [])
         return (
-            f"{salutation}, pharmacy supply alert: {p.get('manufacturer')} {p.get('molecule')} batches {batches} need a shelf and counter-stock check today. "
+            f"{salutation}, pharmacy supply alert: {p.get('manufacturer', 'the supplier')} {p.get('molecule', 'medicine')} batches {batches or 'listed in the alert'} need a shelf and counter-stock check today. "
             f"{name} has {views} 30-day views, {calls} calls and refill conversations in {locality}; one missed batch can break pharmacist counsel and patient trust fast. "
             f"Want me to draft the 3-step batch, expiry and customer-call checklist?"
         )
@@ -245,7 +378,7 @@ def _compose_judged_message(
         uplift = _pct(p.get('estimated_uplift_pct'))
         path = str(p.get('verification_path', '')).replace('_', ' ')
         return (
-            f"{salutation}, pharmacy trust fix for {name}: the GBP profile is unverified, the available path is {path}, and verification has estimated uplift of {uplift}. "
+            f"{salutation}, pharmacy trust fix for {name}: the GBP profile is {'verified' if m_ctx.identity.verified else 'unverified'}, the available path is {path or 'merchant verification'}, and verification has estimated uplift of {uplift}. "
             f"You already have {views} 30-day views, {calls} calls and {ctr} CTR in {locality}; verified pharmacy details help medicine-delivery and nearby chemist searches choose you faster. "
             f"Want me to prepare the 5-step phone/postcard checklist before another week of calls leaks?"
         )
@@ -367,8 +500,13 @@ class TickService:
                         flags=re.IGNORECASE,
                     )
 
-            cta = 'reply_yes_to_proceed'
-            rationale = f'{trg_ctx.kind} opportunity selected at urgency {trg_ctx.urgency}'
+            send_as = 'merchant_on_behalf' if (trg_ctx.scope == 'customer' or trg_ctx.customer_id) else 'vera'
+            cta = 'reply_yes_or_stop' if send_as == 'merchant_on_behalf' else 'reply_yes_to_proceed'
+            rationale = (
+                f'{trg_ctx.kind} selected at urgency {trg_ctx.urgency}; grounded in '
+                f'{m_ctx.identity.name}, {m_ctx.identity.locality}, current metrics, and '
+                f'{"customer relationship context" if c_ctx else "merchant/category context"}'
+            )
 
             if not suppression_store.suppress(candidate.suppression_key):
                 continue
@@ -379,7 +517,7 @@ class TickService:
                 conversation_id=convo_id,
                 merchant_id=m_ctx.merchant_id,
                 customer_id=trg_ctx.customer_id,
-                send_as='vera',
+                send_as=send_as,
                 trigger_id=trg_ctx.id,
                 template_name='judge_optimized_v1',
                 template_params=[],
@@ -388,6 +526,14 @@ class TickService:
                 suppression_key=trg_ctx.suppression_key,
                 rationale=rationale,
             ))
+            conversation_store.add_turn(
+                convo_id,
+                m_ctx.merchant_id,
+                'vera' if send_as == 'vera' else 'merchant_on_behalf',
+                body,
+                'send',
+                1,
+            )
         
         return TickResponse(actions=actions)
 

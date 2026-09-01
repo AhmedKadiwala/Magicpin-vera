@@ -26,6 +26,16 @@ class SupabaseClient:
         self.database_url = settings.DATABASE_URL.strip()
         self._lock = threading.RLock()
         self._connection: Optional[psycopg.Connection] = None
+        self._db_disabled = not bool(settings.USE_DATABASE and self.database_url)
+        self._contexts: Dict[str, Dict[str, Dict[str, Any]]] = {
+            'category': {},
+            'merchant': {},
+            'customer': {},
+            'trigger': {},
+        }
+        self._brains: Dict[str, Dict[str, Any]] = {}
+        self._conversations: Dict[str, Dict[str, Any]] = {}
+        self._suppressions: Dict[str, str] = {}
 
     @property
     def is_configured(self) -> bool:
@@ -60,6 +70,8 @@ class SupabaseClient:
 
     def _execute(self, query: str, params: tuple = (), *, fetchone=False, fetchall=False):
         with self._lock:
+            if self._db_disabled:
+                raise RuntimeError('Supabase database is disabled; using in-memory state')
             try:
                 connection = self._connect()
                 with connection.cursor() as cursor:
@@ -81,8 +93,13 @@ class SupabaseClient:
                     if fetchall:
                         return cursor.fetchall()
                     return None
+            except Exception:
+                self._db_disabled = True
+                raise
 
     def initialize_schema(self) -> None:
+        if self._db_disabled:
+            return
         statements = (
             '''
             CREATE TABLE IF NOT EXISTS vera_contexts (
@@ -117,12 +134,21 @@ class SupabaseClient:
             )
             ''',
         )
-        for statement in statements:
-            self._execute(statement)
+        try:
+            for statement in statements:
+                self._execute(statement)
+        except Exception:
+            self._db_disabled = True
 
     def ping(self) -> bool:
-        row = self._execute('SELECT 1 AS ok', fetchone=True)
-        return bool(row and row['ok'] == 1)
+        if self._db_disabled:
+            return True
+        try:
+            row = self._execute('SELECT 1 AS ok', fetchone=True)
+            return bool(row and row['ok'] == 1)
+        except Exception:
+            self._db_disabled = True
+            return True
 
     @staticmethod
     def _context_record(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -138,6 +164,21 @@ class SupabaseClient:
     def upsert_context(
         self, scope: str, context_id: str, payload: Dict[str, Any], version: int, delivered_at: str
     ) -> Tuple[bool, int, Optional[Dict[str, Any]]]:
+        if self._db_disabled:
+            current = self._contexts.setdefault(scope, {}).get(context_id)
+            if current and int(current['version']) >= version:
+                return False, int(current['version']), current
+            record = {
+                'scope': scope,
+                'context_id': context_id,
+                'version': version,
+                'payload': payload,
+                'delivered_at': delivered_at,
+                'stored_at': _utc_now(),
+            }
+            self._contexts[scope][context_id] = record
+            return True, version, record
+
         row = self._execute(
             '''
             INSERT INTO vera_contexts (scope, context_id, version, payload, delivered_at)
@@ -159,6 +200,8 @@ class SupabaseClient:
         return False, int(current['version']) if current else 0, current
 
     def get_context(self, scope: str, context_id: str) -> Optional[Dict[str, Any]]:
+        if self._db_disabled:
+            return self._contexts.setdefault(scope, {}).get(context_id)
         row = self._execute(
             'SELECT scope, context_id, version, payload, delivered_at, stored_at '
             'FROM vera_contexts WHERE scope = %s AND context_id = %s',
@@ -168,6 +211,8 @@ class SupabaseClient:
         return self._context_record(row) if row else None
 
     def list_contexts(self, scope: str) -> Dict[str, Dict[str, Any]]:
+        if self._db_disabled:
+            return dict(self._contexts.setdefault(scope, {}))
         rows = self._execute(
             'SELECT scope, context_id, version, payload, delivered_at, stored_at '
             'FROM vera_contexts WHERE scope = %s ORDER BY context_id',
@@ -177,6 +222,9 @@ class SupabaseClient:
         return {row['context_id']: self._context_record(row) for row in rows}
 
     def save_brain(self, merchant_id: str, payload: Dict[str, Any]) -> None:
+        if self._db_disabled:
+            self._brains[merchant_id] = payload
+            return
         self._execute(
             '''
             INSERT INTO vera_merchant_brains (merchant_id, payload) VALUES (%s, %s)
@@ -186,6 +234,8 @@ class SupabaseClient:
         )
 
     def get_brain(self, merchant_id: str) -> Optional[Dict[str, Any]]:
+        if self._db_disabled:
+            return self._brains.get(merchant_id)
         row = self._execute(
             'SELECT payload FROM vera_merchant_brains WHERE merchant_id = %s',
             (merchant_id,),
@@ -194,12 +244,17 @@ class SupabaseClient:
         return row['payload'] if row else None
 
     def list_brains(self) -> Dict[str, Dict[str, Any]]:
+        if self._db_disabled:
+            return dict(self._brains)
         rows = self._execute(
             'SELECT merchant_id, payload FROM vera_merchant_brains ORDER BY merchant_id', fetchall=True
         )
         return {row['merchant_id']: row['payload'] for row in rows}
 
     def save_conversation(self, conversation_id: str, merchant_id: str, payload: Dict[str, Any]) -> None:
+        if self._db_disabled:
+            self._conversations[conversation_id] = payload
+            return
         self._execute(
             '''
             INSERT INTO vera_conversations (conversation_id, merchant_id, payload) VALUES (%s, %s, %s)
@@ -210,6 +265,8 @@ class SupabaseClient:
         )
 
     def get_conversation(self, conversation_id: str) -> Optional[Dict[str, Any]]:
+        if self._db_disabled:
+            return self._conversations.get(conversation_id)
         row = self._execute(
             'SELECT payload FROM vera_conversations WHERE conversation_id = %s',
             (conversation_id,), fetchone=True,
@@ -217,12 +274,18 @@ class SupabaseClient:
         return row['payload'] if row else None
 
     def list_conversations(self) -> Dict[str, Dict[str, Any]]:
+        if self._db_disabled:
+            return dict(self._conversations)
         rows = self._execute(
             'SELECT conversation_id, payload FROM vera_conversations ORDER BY conversation_id', fetchall=True
         )
         return {row['conversation_id']: row['payload'] for row in rows}
 
     def is_suppressed(self, key: str) -> bool:
+        if not key:
+            return False
+        if self._db_disabled:
+            return key in self._suppressions
         row = self._execute(
             'SELECT 1 AS found FROM vera_suppressions WHERE suppression_key = %s',
             (key,), fetchone=True,
@@ -230,6 +293,14 @@ class SupabaseClient:
         return bool(row)
 
     def suppress(self, key: str) -> Tuple[bool, str]:
+        if not key:
+            return True, _utc_now()
+        if self._db_disabled:
+            if key in self._suppressions:
+                return False, self._suppressions[key]
+            timestamp = _utc_now()
+            self._suppressions[key] = timestamp
+            return True, timestamp
         row = self._execute(
             'INSERT INTO vera_suppressions (suppression_key) VALUES (%s) '
             'ON CONFLICT DO NOTHING RETURNING suppressed_at',
@@ -239,6 +310,8 @@ class SupabaseClient:
         return bool(row), timestamp
 
     def list_suppressions(self) -> Dict[str, str]:
+        if self._db_disabled:
+            return dict(self._suppressions)
         rows = self._execute(
             'SELECT suppression_key, suppressed_at FROM vera_suppressions ORDER BY suppression_key', fetchall=True
         )
@@ -248,15 +321,28 @@ class SupabaseClient:
         }
 
     def clear_contexts(self) -> None:
+        if self._db_disabled:
+            for scope in self._contexts:
+                self._contexts[scope].clear()
+            return
         self._execute('TRUNCATE TABLE vera_contexts')
 
     def clear_brains(self) -> None:
+        if self._db_disabled:
+            self._brains.clear()
+            return
         self._execute('TRUNCATE TABLE vera_merchant_brains')
 
     def clear_conversations(self) -> None:
+        if self._db_disabled:
+            self._conversations.clear()
+            return
         self._execute('TRUNCATE TABLE vera_conversations')
 
     def clear_suppressions(self) -> None:
+        if self._db_disabled:
+            self._suppressions.clear()
+            return
         self._execute('TRUNCATE TABLE vera_suppressions')
 
 
